@@ -1,0 +1,39 @@
+
+name: Build Windows application
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build standalone Windows application
+        run: |
+          python -m PyInstaller --noconfirm --clean --onedir --windowed --name CRV_Photo_Processor --collect-all playwright --collect-all openpyxl --collect-all PIL crv_photo_processor.py
+
+      - name: Package application
+        run: |
+          Compress-Archive -Path dist\CRV_Photo_Processor -DestinationPath CRV_Photo_Processor_Windows.zip -Force
+
+      - name: Upload executable package
+        uses: actions/upload-artifact@v4
+        with:
+          name: CRV_Photo_Processor_Windows
+          path: CRV_Photo_Processor_Windows.zip
+          retention-days: 30
