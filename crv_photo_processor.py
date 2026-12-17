@@ -127,7 +127,95 @@ def insert_centered_image(ws, row, data, XLImage, AnchorMarker, OneCellAnchor, X
     ws.cell(row,PHOTO_COL).border=Border(left=side,right=side,top=side,bottom=side)
     return stream, im.size
 
-def run_workbook(filepath, progress):
+def column_number(value):
+    value = clean(value).upper()
+    if value.isdigit(): return int(value)
+    if not re.fullmatch(r"[A-Z]{1,3}", value):
+        raise ValueError(f"Invalid Excel column: {value}")
+    n = 0
+    for ch in value: n = n * 26 + ord(ch) - 64
+    return n
+
+def click_supplier_search(page):
+    # Barò's magnifying-glass control, plus common Shopify theme selectors.
+    selectors = [
+        'button[aria-label*="search" i]', 'a[aria-label*="search" i]',
+        'button[title*="search" i]', 'a[title*="search" i]',
+        'button.header__icon--search', '.header__search button',
+        'summary.header__icon--search', 'button[ data-search-toggle ]',
+        '[data-search-toggle]', '.search-modal__toggle', '.site-header__search-toggle',
+        'button:has(svg)', 'a:has(svg)'
+    ]
+    for sel in selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                # Avoid clicking arbitrary SVG controls: use generic svg selectors only as last resort.
+                if sel in ('button:has(svg)', 'a:has(svg)'):
+                    label = (loc.get_attribute('aria-label') or '') + ' ' + (loc.get_attribute('title') or '')
+                    if 'search' not in label.lower(): continue
+                loc.click(timeout=2500)
+                page.wait_for_timeout(350)
+                return True
+        except: pass
+    return False
+
+def search_supplier_sku(page, base_url, sku):
+    page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+    try: page.wait_for_load_state("networkidle", timeout=5000)
+    except: pass
+    clicked = click_supplier_search(page)
+    search_selectors = [
+        'input[type="search"]', 'input[name="q"]', 'input[name="query"]',
+        'input[placeholder*="search" i]', 'input[aria-label*="search" i]',
+        '.search-modal input', 'form[action*="/search"] input'
+    ]
+    field = None
+    for sel in search_selectors:
+        try:
+            loc = page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                field = loc; break
+        except: pass
+    if field is not None:
+        field.fill(sku, timeout=8000)
+        field.press("Enter", timeout=8000)
+        try: page.wait_for_load_state("domcontentloaded", timeout=15000)
+        except: pass
+        page.wait_for_timeout(900)
+    else:
+        # Shopify-compatible fallback, preserving the same search term.
+        search_url = urllib.parse.urljoin(base_url.rstrip('/') + '/', 'search?q=' + urllib.parse.quote(sku))
+        page.goto(search_url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(700)
+
+    # Prefer product links from the search results, not unrelated links in the header/footer.
+    links = page.locator('a[href*="/products/"]')
+    urls=[]; seen=set()
+    for i in range(min(links.count(), 30)):
+        try:
+            href=links.nth(i).get_attribute('href')
+            full=absolute(page.url, href or '')
+            if full and full not in seen:
+                seen.add(full); urls.append(full)
+        except: pass
+    # If the search page itself is a product page, include it.
+    if '/products/' in page.url: urls.insert(0,page.url)
+    return urls, clicked
+
+def page_contains_sku(page, sku):
+    # Check rendered text and embedded Shopify product/variant data.
+    try:
+        body = page.locator('body').inner_text(timeout=5000)
+        if sku.casefold() in body.casefold(): return True
+    except: pass
+    try:
+        html = page.content()
+        if sku.casefold() in html.casefold(): return True
+    except: pass
+    return False
+
+def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, link_col, photo_col):
     ensure("openpyxl")
     ensure("pillow","PIL")
     ensure("playwright")
@@ -138,33 +226,56 @@ def run_workbook(filepath, progress):
     from openpyxl.styles import Border, Side
     from playwright.sync_api import sync_playwright
 
+    sku_col_n=column_number(sku_col); link_col_n=column_number(link_col); photo_col_n=column_number(photo_col)
     wb=openpyxl.load_workbook(filepath)
-    if SHEET not in wb.sheetnames:
-        raise RuntimeError(f"Worksheet '{SHEET}' not found. Available sheets: {', '.join(wb.sheetnames)}")
-    ws=wb[SHEET]
-    rows=[(r,clean(ws.cell(r,LINK_COL).value)) for r in range(2,ws.max_row+1) if clean(ws.cell(r,LINK_COL).value)]
-    if not rows: raise RuntimeError("No links found in column Q.")
+    if sheet_name not in wb.sheetnames:
+        raise RuntimeError(f"Worksheet '{sheet_name}' not found. Available sheets: {', '.join(wb.sheetnames)}")
+    ws=wb[sheet_name]
+    if mode == "supplier":
+        if not supplier_url.lower().startswith(("http://","https://")):
+            raise RuntimeError("Enter a valid supplier website URL beginning with http:// or https://")
+        rows=[(r,clean(ws.cell(r,sku_col_n).value)) for r in range(2,ws.max_row+1) if clean(ws.cell(r,sku_col_n).value)]
+        source_label=f"Supplier search: {supplier_url} (SKU column {sku_col})"
+    else:
+        rows=[(r,clean(ws.cell(r,link_col_n).value)) for r in range(2,ws.max_row+1) if clean(ws.cell(r,link_col_n).value)]
+        source_label=f"Product URL (column {link_col})"
+    if not rows: raise RuntimeError("No populated product identifiers were found in the selected column.")
     out=Path(filepath).with_name(Path(filepath).stem+"_PHOTOS_COMPLETED.xlsx")
     logp=Path(filepath).with_name(Path(filepath).stem+"_photo_lookup_log.csv")
-    streams=[]; logs=[]; success=0; failed=0; skipped=0
-    progress(f"{len(rows)} links found in column Q. Launching Chrome…")
+    streams=[]; logs=[]; success=0; failed=0
+    progress(f"{len(rows)} rows found. Launching Chrome…")
     with sync_playwright() as p:
         browser=p.chromium.launch(channel="chrome",headless=False)
         context=browser.new_context(ignore_https_errors=True)
-        page=context.new_page()
-        page.set_viewport_size({"width":1440,"height":950})
-        for i,(r,url) in enumerate(rows,1):
-            progress(f"{i}/{len(rows)} — opening row {r}")
-            status="FAILED"; used=""; dims=""
+        page=context.new_page(); page.set_viewport_size({"width":1440,"height":950})
+        for i,(r,identifier) in enumerate(rows,1):
+            progress(f"{i}/{len(rows)} — processing row {r}: {identifier}")
+            status="FAILED"; used=""; dims=""; product_url=""
             try:
-                if not url.lower().startswith(("http://","https://")):
-                    raise ValueError("Column Q value is not a valid http(s) URL")
-                page.goto(url,wait_until="domcontentloaded",timeout=60000)
-                try: page.wait_for_load_state("networkidle",timeout=7000)
-                except: pass
+                if mode == "supplier":
+                    product_urls, clicked = search_supplier_sku(page,supplier_url,identifier)
+                    if not product_urls:
+                        raise RuntimeError("No product result link found for this SKU")
+                    matched_page=None
+                    for candidate_url in product_urls[:8]:
+                        try:
+                            page.goto(candidate_url,wait_until="domcontentloaded",timeout=45000)
+                            try: page.wait_for_load_state("networkidle",timeout=4000)
+                            except: pass
+                            if page_contains_sku(page,identifier):
+                                matched_page=page.url; product_url=page.url; break
+                        except: continue
+                    if not matched_page:
+                        raise RuntimeError("Product result found, but SKU could not be verified on its product page")
+                else:
+                    if not identifier.lower().startswith(("http://","https://")):
+                        raise ValueError(f"Column {link_col} value is not a valid http(s) URL")
+                    page.goto(identifier,wait_until="domcontentloaded",timeout=60000)
+                    try: page.wait_for_load_state("networkidle",timeout=7000)
+                    except: pass
+                    product_url=page.url
                 page.wait_for_timeout(500)
                 candidates=collect_image_candidates(page)
-                # If first image is a tiny icon or placeholder, try subsequent gallery candidates.
                 for image_url,kind in candidates[:20]:
                     data=download_candidate(context,page,image_url)
                     if not data: continue
@@ -172,48 +283,82 @@ def run_workbook(filepath, progress):
                         from PIL import Image as PIL
                         test=PIL.open(BytesIO(data)); test.load()
                         if test.width<100 or test.height<100: continue
+                        # insert_centered_image uses PHOTO_COL; set the selected target for this run.
+                        global PHOTO_COL
+                        PHOTO_COL=photo_col_n
                         stream,size=insert_centered_image(ws,r,data,XLImage,AnchorMarker,OneCellAnchor,XDRPositiveSize2D,Side,Border)
                         streams.append(stream); used=image_url; dims=f"{size[0]}x{size[1]}"
                         status="PHOTO INSERTED";success+=1;break
                     except Exception: continue
                 if status!="PHOTO INSERTED":
-                    failed+=1
-                    status="NO VALID PRODUCT IMAGE FOUND"
+                    failed+=1;status="NO VALID PRODUCT IMAGE FOUND"
             except Exception as e:
                 failed+=1;status="ERROR: "+str(e)[:180]
-            logs.append([r,url,status,used,dims])
+            logs.append([r,identifier,status,product_url,used,dims])
         browser.close()
     wb.save(out)
     with open(logp,"w",newline="",encoding="utf-8-sig") as f:
-        w=csv.writer(f);w.writerow(["Excel row","Source URL (column Q)","Result","Image URL used","Original image dimensions"]);w.writerows(logs)
+        w=csv.writer(f);w.writerow(["Excel row",source_label,"Result","Matched product URL","Image URL used","Original image dimensions"]);w.writerows(logs)
     return out,logp,len(rows),success,failed
 
 class App:
     def __init__(self,root):
         self.root=root;root.title("CRV Photo Processor")
-        root.geometry("740x350");root.resizable(False,False)
+        root.geometry("800x650");root.resizable(False,False)
         f=ttk.Frame(root,padding=20);f.pack(fill="both",expand=True)
-        ttk.Label(f,text="CRV Photo Processor",font=("Segoe UI",16,"bold")).pack(anchor="w")
-        ttk.Label(f,text="Reads product links from column Q, opens each page, downloads the product photo and inserts it in column A, centred inside the existing cell with a subtle border.",wraplength=690).pack(anchor="w",pady=(8,16))
-        row=ttk.Frame(f);row.pack(fill="x");self.file=tk.StringVar()
+        ttk.Label(f,text="CRV Photo Processor",font=("Segoe UI",17,"bold")).pack(anchor="w")
+        ttk.Label(f,text="Retrieve product photos using individual product URLs or by searching a supplier website with SKU/EAN codes.",wraplength=750).pack(anchor="w",pady=(6,14))
+        self.mode=tk.StringVar(value="supplier")
+        modes=ttk.LabelFrame(f,text="Retrieval method",padding=10);modes.pack(fill="x",pady=4)
+        ttk.Radiobutton(modes,text="Supplier website + SKU/EAN",variable=self.mode,value="supplier",command=self.update_mode).pack(anchor="w")
+        ttk.Radiobutton(modes,text="Individual product URLs",variable=self.mode,value="url",command=self.update_mode).pack(anchor="w")
+        self.supplier_frame=ttk.LabelFrame(f,text="Supplier search settings",padding=10);self.supplier_frame.pack(fill="x",pady=5)
+        self.supplier_url=tk.StringVar(value="https://barocosmetics.com/")
+        self.sku_col=tk.StringVar(value="B")
+        self.add_field(self.supplier_frame,"Supplier website URL",self.supplier_url,0)
+        self.add_field(self.supplier_frame,"SKU / EAN column",self.sku_col,1)
+        self.url_frame=ttk.LabelFrame(f,text="Individual URL settings",padding=10);self.url_frame.pack(fill="x",pady=5)
+        self.link_col=tk.StringVar(value="Q")
+        self.add_field(self.url_frame,"Product URL column",self.link_col,0)
+        common=ttk.LabelFrame(f,text="Excel settings",padding=10);common.pack(fill="x",pady=5)
+        self.sheet=tk.StringVar(value="Supplier's Listing")
+        self.photo_col=tk.StringVar(value="A")
+        self.add_field(common,"Worksheet name",self.sheet,0)
+        self.add_field(common,"Photo destination column",self.photo_col,1)
+        row=ttk.Frame(f);row.pack(fill="x",pady=(8,4));self.file=tk.StringVar()
         ttk.Entry(row,textvariable=self.file).pack(side="left",fill="x",expand=True)
-        ttk.Button(row,text="Browse…",command=self.browse).pack(side="left",padx=8)
-        self.bar=ttk.Progressbar(f,mode="indeterminate");self.bar.pack(fill="x",pady=(20,8))
-        self.status=tk.StringVar(value="Select CRV_ROGUE.xlsx to begin.")
-        ttk.Label(f,textvariable=self.status,wraplength=690).pack(anchor="w")
-        ttk.Label(f,text="Row heights and column widths are never changed. The original workbook is not overwritten. A CSV audit log is also created.",wraplength=690).pack(anchor="w",pady=12)
-        self.btn=ttk.Button(f,text="Start photo extraction",command=self.start);self.btn.pack(anchor="e",pady=8)
-        self.q=queue.Queue();root.after(250,self.poll)
+        ttk.Button(row,text="Browse Excel…",command=self.browse).pack(side="left",padx=8)
+        self.bar=ttk.Progressbar(f,mode="indeterminate");self.bar.pack(fill="x",pady=(12,7))
+        self.status=tk.StringVar(value="Select an Excel workbook. Barò Cosmetics is prefilled as an example supplier.")
+        ttk.Label(f,textvariable=self.status,wraplength=750).pack(anchor="w")
+        ttk.Label(f,text="The original workbook is never overwritten. Existing row heights and column widths are preserved. A CSV audit log is created beside the output workbook.",wraplength=750).pack(anchor="w",pady=10)
+        self.btn=ttk.Button(f,text="Start photo extraction",command=self.start);self.btn.pack(anchor="e",pady=5)
+        self.q=queue.Queue();root.after(250,self.poll);self.update_mode()
+    def add_field(self,parent,label,var,row):
+        line=ttk.Frame(parent);line.pack(fill="x",pady=3)
+        ttk.Label(line,text=label,width=25).pack(side="left")
+        ttk.Entry(line,textvariable=var).pack(side="left",fill="x",expand=True)
+    def update_mode(self):
+        if self.mode.get()=="supplier":
+            self.supplier_frame.pack(fill="x",pady=5);self.url_frame.pack_forget()
+        else:
+            self.url_frame.pack(fill="x",pady=5);self.supplier_frame.pack_forget()
     def browse(self):
         x=filedialog.askopenfilename(filetypes=[("Excel workbook","*.xlsx;*.xlsm")])
         if x:self.file.set(x)
     def start(self):
         p=Path(self.file.get().strip().strip('"'))
         if not p.exists():messagebox.showwarning("Select workbook","Choose your CRV Excel file.");return
+        try:
+            column_number(self.photo_col.get())
+            if self.mode.get()=="supplier":column_number(self.sku_col.get())
+            else:column_number(self.link_col.get())
+        except Exception as e:messagebox.showwarning("Check columns",str(e));return
         self.btn.config(state="disabled");self.bar.start(12)
-        threading.Thread(target=self.worker,args=(p,),daemon=True).start()
-    def worker(self,p):
-        try:self.q.put(("done",run_workbook(p,lambda s:self.q.put(("status",s)))))
+        args=(p,self.mode.get(),self.supplier_url.get().strip(),self.sheet.get().strip(),self.sku_col.get().strip(),self.link_col.get().strip(),self.photo_col.get().strip())
+        threading.Thread(target=self.worker,args=args,daemon=True).start()
+    def worker(self,p,mode,url,sheet,sku_col,link_col,photo_col):
+        try:self.q.put(("done",run_workbook(p,lambda s:self.q.put(("status",s)),mode,url,sheet,sku_col,link_col,photo_col)))
         except Exception as e:self.q.put(("error",str(e)+"\n\n"+traceback.format_exc()))
     def poll(self):
         try:
@@ -223,8 +368,8 @@ class App:
                 elif k=="done":
                     self.bar.stop();self.btn.config(state="normal")
                     out,log,n,ok,bad=v
-                    self.status.set(f"Finished: {ok} photos inserted; {bad} links need review.")
-                    messagebox.showinfo("Completed",f"Links processed: {n}\nPhotos inserted: {ok}\nFailed/needs review: {bad}\n\nWorkbook:\n{out}\n\nAudit log:\n{log}")
+                    self.status.set(f"Finished: {ok} photos inserted; {bad} rows need review.")
+                    messagebox.showinfo("Completed",f"Rows processed: {n}\nPhotos inserted: {ok}\nFailed/needs review: {bad}\n\nWorkbook:\n{out}\n\nAudit log:\n{log}")
                 else:
                     self.bar.stop();self.btn.config(state="normal");messagebox.showerror("Failed",v)
         except queue.Empty:pass
