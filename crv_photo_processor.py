@@ -170,106 +170,144 @@ def _visible_search_field(page):
         except: pass
     return None
 
+def _is_search_or_nonproduct_url(url):
+    try:
+        u=urllib.parse.urlparse(url)
+        path=u.path.lower().rstrip('/')
+        query=u.query.lower()
+        if any(x in path for x in ('/search','/collections','/category','/categories','/shop','/catalog','/pages/')):
+            return True
+        if any(x in query for x in ('q=','query=','search=','s=')):
+            return True
+        return False
+    except Exception:
+        return True
+
 def _extract_search_results(page, sku):
-    # Collect links from result-like regions only; never crawl arbitrary catalogue links.
+    # Only collect links inside product-like cards. Never score a URL/query string
+    # as a match: the SKU in the search URL is not proof of a product match.
     data=page.evaluate(r'''(sku) => {
       const norm=s=>(s||'').replace(/\s+/g,' ').trim();
-      const regions=[
-        '[role="main"]','main','[class*="search-result" i]','[id*="search-result" i]',
-        '[class*="search__results" i]','[class*="product-grid" i]','[class*="product-list" i]',
-        '[class*="results" i]'
+      const selectors=[
+        '[class*="product-card" i]','[class*="product-item" i]','[class*="grid__item" i]',
+        'li.product','article.product','[data-product-id]','[data-product-handle]'
       ];
       const found=[]; const seen=new Set();
-      for(const sel of regions){
-        document.querySelectorAll(sel).forEach(region=>{
-          region.querySelectorAll('a[href]').forEach(a=>{
-            const href=a.href; if(!href || seen.has(href)) return;
-            const card=a.closest('li,article,[class*="product" i],[class*="card" i]')||a.parentElement;
-            const text=norm((card?.innerText||a.innerText||'').slice(0,1200));
-            if(!/product|item|detail/i.test((a.href+' '+a.className+' '+(card?.className||''))) && !text.toLowerCase().includes(sku.toLowerCase())) return;
-            seen.add(href); found.push({href,text,anchor: norm(a.innerText||a.getAttribute('aria-label')||'')});
+      for(const sel of selectors){
+        document.querySelectorAll(sel).forEach(card=>{
+          const text=norm(card.innerText||'');
+          // Product-card membership is the signal; the product page must independently verify the SKU.
+          card.querySelectorAll('a[href]').forEach(a=>{
+            const href=a.href;
+            if(!href || seen.has(href)) return;
+            seen.add(href); found.push({href,text,anchor:norm(a.innerText||a.getAttribute('aria-label')||'')});
           });
         });
       }
       return found;
     }''', sku)
-    scored=[]
+    scored=[]; seen=set()
+    pattern=re.compile(r'(?<![A-Za-z0-9])'+re.escape(sku)+r'(?![A-Za-z0-9])',re.I)
     for item in data:
         href=item.get('href','')
-        if not href.startswith(('http://','https://')): continue
-        text=(item.get('text','')+' '+item.get('anchor','')+' '+href).casefold()
-        score=100 if re.search(r'(?<![a-z0-9])'+re.escape(sku.casefold())+r'(?![a-z0-9])',text) else 0
-        if score: scored.append((score,href))
-    scored.sort(key=lambda x:-x[0])
-    out=[]; seen=set()
-    for _,u in scored:
-        if u not in seen: seen.add(u);out.append(u)
-    return out
+        if not href.startswith(('http://','https://')) or _is_search_or_nonproduct_url(href): continue
+        # Never use the SKU in the URL/query as verification; page verification follows.
+        if href not in seen: seen.add(href); scored.append(href)
+    return scored
 
 def search_supplier_sku(page, base_url, sku):
-    # Use the supplier's own visible search form; no platform-specific URL assumptions.
+    # Use the visible supplier search UI. A search results page is never itself
+    # accepted as a product page.
     page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
     try: page.wait_for_load_state("networkidle", timeout=4000)
     except: pass
-    clicked=click_supplier_search(page)
+    click_supplier_search(page)
     field=_visible_search_field(page)
     if field is None:
-        # Some sites expose a search form directly without a separate icon.
-        field=_visible_search_field(page)
-    if field is None:
-        raise RuntimeError("Could not identify a visible supplier search field. This website may need a supplier-specific profile.")
-
+        raise RuntimeError("Could not identify a visible supplier search field. This supplier may need a saved search profile.")
     form=field.locator("xpath=ancestor::form[1]")
-    before_url=page.url
     field.fill(sku,timeout=10000)
     submitted=False
     try:
-        submit=form.locator('button[type="submit"],input[type="submit"],button:not([type])').first
+        submit=form.locator('button[type="submit"],input[type="submit"],button:not([type]),button[aria-label*="search" i]').first
         if submit.count() and submit.is_visible():
-            submit.click(timeout=5000); submitted=True
+            submit.click(timeout=7000); submitted=True
     except: pass
     if not submitted:
-        # Native form submit is a generic fallback for sites without a visible submit button.
         try: field.press("Enter",timeout=5000); submitted=True
         except: pass
-    if not submitted:
-        raise RuntimeError("Search field was found, but the search form could not be submitted.")
+    if not submitted: raise RuntimeError("Search form could not be submitted.")
     try: page.wait_for_load_state("domcontentloaded",timeout=15000)
     except: pass
-    try: page.wait_for_timeout(900)
+    try: page.wait_for_timeout(1200)
     except: pass
-
-    urls=_extract_search_results(page,sku)
-    # If the site navigated directly to a product, only consider it when SKU is verifiable.
-    if '/product' in urllib.parse.urlparse(page.url).path.lower() and page_contains_sku(page,sku):
-        urls.insert(0,page.url)
-    return urls,clicked
+    # Do not let the search-results URL itself become a candidate.
+    if _is_search_or_nonproduct_url(page.url):
+        urls=_extract_search_results(page,sku)
+    else:
+        urls=[page.url] if page.url.startswith(('http://','https://')) else []
+    return urls,True
 
 def page_contains_sku(page, sku):
-    # Strict verification: SKU must appear as a product identifier, not anywhere in page HTML.
+    # Strict product-page verification: SKU must appear in product-specific
+    # structured data or a clearly labelled SKU/MPN/GTIN field. No generic
+    # page-text fallback (which can match search terms/recommendations).
     try:
         identifiers=page.evaluate(r'''() => {
-          const out=[]; const add=v=>{if(v!==undefined&&v!==null)out.push(String(v));};
+          const out=[]; const add=v=>{if(v!==undefined&&v!==null&&String(v).trim())out.push(String(v).trim());};
           document.querySelectorAll('script[type="application/ld+json"]').forEach(s=>{
             try{const walk=x=>{if(Array.isArray(x))return x.forEach(walk);if(x&&typeof x==='object'){
-              const t=x['@type']; if(t==='Product'||(Array.isArray(t)&&t.includes('Product'))){add(x.sku);add(x.mpn);add(x.gtin);add(x.gtin13);add(x.gtin14);}
-              Object.values(x).forEach(walk);
+              const t=x['@type']; if(t==='Product'||(Array.isArray(t)&&t.includes('Product'))){
+                add(x.sku);add(x.mpn);add(x.gtin);add(x.gtin8);add(x.gtin12);add(x.gtin13);add(x.gtin14);
+              } Object.values(x).forEach(walk);
             }};walk(JSON.parse(s.textContent||'{}'));}catch(e){}
           });
           for(const sel of ['[itemprop="sku"]','[itemprop="mpn"]','[data-sku]','[data-product-sku]','.sku','.product-sku','[class*="variant-sku" i]']){
-            document.querySelectorAll(sel).forEach(e=>{add(e.getAttribute('content'));add(e.getAttribute('data-sku'));add(e.innerText);});
+            document.querySelectorAll(sel).forEach(e=>{add(e.getAttribute('content'));add(e.getAttribute('data-sku'));add(e.getAttribute('data-product-sku'));add(e.innerText);});
           }
+          // Labelled product identifier text only; avoid scanning the whole page.
+          const nodes=[...document.querySelectorAll('main label,main dt,main th,main [class*="sku" i],main [id*="sku" i]')];
+          nodes.forEach(e=>{const t=(e.innerText||'').trim(); if(/\b(sku|mpn|ean|gtin|code)\b/i.test(t)) add(t);});
           return out;
         }''')
         for value in identifiers:
+            # Accept exact identifier value or a clearly labelled identifier line.
             if re.fullmatch(re.escape(sku),clean(value),re.I): return True
-    except: pass
-    # Fallback: exact standalone SKU in rendered product details, not raw HTML or recommendations.
-    try:
-        body=page.locator('main').inner_text(timeout=5000)
-        if re.search(r'(?<![A-Za-z0-9])'+re.escape(sku)+r'(?![A-Za-z0-9])',body,re.I): return True
+            if re.search(r'\b(?:sku|mpn|ean|gtin|code)\b\s*[:#-]?\s*'+re.escape(sku)+r'(?![A-Za-z0-9])',clean(value),re.I): return True
     except: pass
     return False
+
+def collect_verified_product_images(page):
+    # SKU mode deliberately excludes og:image/twitter:image: those often point
+    # to the same site-wide social/stock image on every page.
+    vals=page.evaluate(r'''() => {
+      const out=[]; const add=(u,k)=>{if(u)out.push({u:String(u).trim(),kind:k});};
+      document.querySelectorAll('script[type="application/ld+json"]').forEach(s=>{
+        try{const walk=x=>{if(Array.isArray(x))return x.forEach(walk);if(x&&typeof x==='object'){
+          const t=x['@type']; if(t==='Product'||(Array.isArray(t)&&t.includes('Product'))){
+            const a=x.image; (Array.isArray(a)?a:[a]).forEach(v=>add(typeof v==='string'?v:(v&&v.url),'product-jsonld'));
+          } Object.values(x).forEach(walk);
+        }};walk(JSON.parse(s.textContent||'{}'));}catch(e){}
+      });
+      const selectors=['main [class*="product" i] img','main [class*="gallery" i] img','main [class*="media" i] img',
+        'main [data-zoom-image]','main [data-large-image]','main img[itemprop="image"]'];
+      const seen=new Set();
+      selectors.forEach(sel=>document.querySelectorAll(sel).forEach(i=>{
+        const u=i.getAttribute('data-zoom-image')||i.getAttribute('data-large-image')||i.getAttribute('data-src')||i.getAttribute('data-original')||i.currentSrc||i.src;
+        const alt=(i.alt||'')+' '+(i.className||'');
+        if(!u||/logo|icon|sprite|payment|flag|banner|placeholder/i.test(alt))return;
+        if(!seen.has(u)){seen.add(u);add(u,'product-gallery');}
+      }));
+      return out;
+    }''')
+    out=[]; seen=set()
+    for x in vals:
+        u=absolute(page.url,x.get('u',''))
+        if not u or u in seen or u.startswith(('data:','blob:')): continue
+        if re.search(r'\.(?:svg|gif)(?:[?#]|$)',u,re.I): continue
+        if re.search(r'logo|banner|placeholder',u,re.I): continue
+        seen.add(u);out.append((u,x.get('kind','')))
+    return out
 
 def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, link_col, photo_col):
     ensure("openpyxl")
@@ -298,7 +336,7 @@ def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, li
     if not rows: raise RuntimeError("No populated product identifiers were found in the selected column.")
     out=Path(filepath).with_name(Path(filepath).stem+"_PHOTOS_COMPLETED.xlsx")
     logp=Path(filepath).with_name(Path(filepath).stem+"_photo_lookup_log.csv")
-    streams=[]; logs=[]; success=0; failed=0
+    streams=[]; logs=[]; success=0; failed=0; used_product_image_urls=set()
     progress(f"{len(rows)} rows found. Launching Chrome…")
     with sync_playwright() as p:
         browser=p.chromium.launch(channel="chrome",headless=False)
@@ -318,7 +356,7 @@ def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, li
                             page.goto(candidate_url,wait_until="domcontentloaded",timeout=45000)
                             try: page.wait_for_load_state("networkidle",timeout=4000)
                             except: pass
-                            if page_contains_sku(page,identifier):
+                            if not _is_search_or_nonproduct_url(page.url) and page_contains_sku(page,identifier):
                                 matched_page=page.url; product_url=page.url; break
                         except: continue
                     if not matched_page:
@@ -331,8 +369,10 @@ def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, li
                     except: pass
                     product_url=page.url
                 page.wait_for_timeout(500)
-                candidates=collect_image_candidates(page)
+                candidates=collect_verified_product_images(page) if mode == "supplier" else collect_image_candidates(page)
                 for image_url,kind in candidates[:20]:
+                    if mode == "supplier" and image_url in used_product_image_urls:
+                        continue
                     data=download_candidate(context,page,image_url)
                     if not data: continue
                     try:
@@ -344,6 +384,7 @@ def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, li
                         PHOTO_COL=photo_col_n
                         stream,size=insert_centered_image(ws,r,data,XLImage,AnchorMarker,OneCellAnchor,XDRPositiveSize2D,Side,Border)
                         streams.append(stream); used=image_url; dims=f"{size[0]}x{size[1]}"
+                        if mode == "supplier": used_product_image_urls.add(image_url)
                         status="PHOTO INSERTED";success+=1;break
                     except Exception: continue
                 if status!="PHOTO INSERTED":
