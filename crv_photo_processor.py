@@ -137,81 +137,137 @@ def column_number(value):
     return n
 
 def click_supplier_search(page):
-    # Barò's magnifying-glass control, plus common Shopify theme selectors.
+    # Open a likely search control without clicking arbitrary icon buttons.
     selectors = [
         'button[aria-label*="search" i]', 'a[aria-label*="search" i]',
-        'button[title*="search" i]', 'a[title*="search" i]',
-        'button.header__icon--search', '.header__search button',
-        'summary.header__icon--search', 'button[ data-search-toggle ]',
-        '[data-search-toggle]', '.search-modal__toggle', '.site-header__search-toggle',
-        'button:has(svg)', 'a:has(svg)'
+        '[title*="search" i]', '[data-search-toggle]',
+        'button.header__icon--search', 'summary.header__icon--search',
+        '.search-modal__toggle', '.site-header__search-toggle',
+        'button[class*="search" i]', 'a[class*="search" i]'
     ]
     for sel in selectors:
         try:
-            loc = page.locator(sel).first
+            loc=page.locator(sel).first
             if loc.count() and loc.is_visible():
-                # Avoid clicking arbitrary SVG controls: use generic svg selectors only as last resort.
-                if sel in ('button:has(svg)', 'a:has(svg)'):
-                    label = (loc.get_attribute('aria-label') or '') + ' ' + (loc.get_attribute('title') or '')
-                    if 'search' not in label.lower(): continue
-                loc.click(timeout=2500)
-                page.wait_for_timeout(350)
+                loc.click(timeout=3000)
+                page.wait_for_timeout(250)
                 return True
         except: pass
     return False
 
-def search_supplier_sku(page, base_url, sku):
-    page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
-    try: page.wait_for_load_state("networkidle", timeout=5000)
-    except: pass
-    clicked = click_supplier_search(page)
-    search_selectors = [
-        'input[type="search"]', 'input[name="q"]', 'input[name="query"]',
-        'input[placeholder*="search" i]', 'input[aria-label*="search" i]',
-        '.search-modal input', 'form[action*="/search"] input'
+def _visible_search_field(page):
+    selectors = [
+        'form[role="search"] input:not([type="hidden"])',
+        'input[type="search"]:visible', 'input[name="q"]:visible',
+        'input[name="query"]:visible', 'input[placeholder*="search" i]:visible',
+        'input[aria-label*="search" i]:visible',
+        'form[action*="search" i] input:not([type="hidden"]):visible'
     ]
-    field = None
-    for sel in search_selectors:
+    for sel in selectors:
         try:
-            loc = page.locator(sel).first
-            if loc.count() and loc.is_visible():
-                field = loc; break
+            loc=page.locator(sel).first
+            if loc.count() and loc.is_visible() and loc.is_enabled(): return loc
         except: pass
-    if field is not None:
-        field.fill(sku, timeout=8000)
-        field.press("Enter", timeout=8000)
-        try: page.wait_for_load_state("domcontentloaded", timeout=15000)
-        except: pass
-        page.wait_for_timeout(900)
-    else:
-        # Shopify-compatible fallback, preserving the same search term.
-        search_url = urllib.parse.urljoin(base_url.rstrip('/') + '/', 'search?q=' + urllib.parse.quote(sku))
-        page.goto(search_url, wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(700)
+    return None
 
-    # Prefer product links from the search results, not unrelated links in the header/footer.
-    links = page.locator('a[href*="/products/"]')
-    urls=[]; seen=set()
-    for i in range(min(links.count(), 30)):
-        try:
-            href=links.nth(i).get_attribute('href')
-            full=absolute(page.url, href or '')
-            if full and full not in seen:
-                seen.add(full); urls.append(full)
+def _extract_search_results(page, sku):
+    # Collect links from result-like regions only; never crawl arbitrary catalogue links.
+    data=page.evaluate(r'''(sku) => {
+      const norm=s=>(s||'').replace(/\s+/g,' ').trim();
+      const regions=[
+        '[role="main"]','main','[class*="search-result" i]','[id*="search-result" i]',
+        '[class*="search__results" i]','[class*="product-grid" i]','[class*="product-list" i]',
+        '[class*="results" i]'
+      ];
+      const found=[]; const seen=new Set();
+      for(const sel of regions){
+        document.querySelectorAll(sel).forEach(region=>{
+          region.querySelectorAll('a[href]').forEach(a=>{
+            const href=a.href; if(!href || seen.has(href)) return;
+            const card=a.closest('li,article,[class*="product" i],[class*="card" i]')||a.parentElement;
+            const text=norm((card?.innerText||a.innerText||'').slice(0,1200));
+            if(!/product|item|detail/i.test((a.href+' '+a.className+' '+(card?.className||''))) && !text.toLowerCase().includes(sku.toLowerCase())) return;
+            seen.add(href); found.push({href,text,anchor: norm(a.innerText||a.getAttribute('aria-label')||'')});
+          });
+        });
+      }
+      return found;
+    }''', sku)
+    scored=[]
+    for item in data:
+        href=item.get('href','')
+        if not href.startswith(('http://','https://')): continue
+        text=(item.get('text','')+' '+item.get('anchor','')+' '+href).casefold()
+        score=100 if re.search(r'(?<![a-z0-9])'+re.escape(sku.casefold())+r'(?![a-z0-9])',text) else 0
+        if score: scored.append((score,href))
+    scored.sort(key=lambda x:-x[0])
+    out=[]; seen=set()
+    for _,u in scored:
+        if u not in seen: seen.add(u);out.append(u)
+    return out
+
+def search_supplier_sku(page, base_url, sku):
+    # Use the supplier's own visible search form; no platform-specific URL assumptions.
+    page.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+    try: page.wait_for_load_state("networkidle", timeout=4000)
+    except: pass
+    clicked=click_supplier_search(page)
+    field=_visible_search_field(page)
+    if field is None:
+        # Some sites expose a search form directly without a separate icon.
+        field=_visible_search_field(page)
+    if field is None:
+        raise RuntimeError("Could not identify a visible supplier search field. This website may need a supplier-specific profile.")
+
+    form=field.locator("xpath=ancestor::form[1]")
+    before_url=page.url
+    field.fill(sku,timeout=10000)
+    submitted=False
+    try:
+        submit=form.locator('button[type="submit"],input[type="submit"],button:not([type])').first
+        if submit.count() and submit.is_visible():
+            submit.click(timeout=5000); submitted=True
+    except: pass
+    if not submitted:
+        # Native form submit is a generic fallback for sites without a visible submit button.
+        try: field.press("Enter",timeout=5000); submitted=True
         except: pass
-    # If the search page itself is a product page, include it.
-    if '/products/' in page.url: urls.insert(0,page.url)
-    return urls, clicked
+    if not submitted:
+        raise RuntimeError("Search field was found, but the search form could not be submitted.")
+    try: page.wait_for_load_state("domcontentloaded",timeout=15000)
+    except: pass
+    try: page.wait_for_timeout(900)
+    except: pass
+
+    urls=_extract_search_results(page,sku)
+    # If the site navigated directly to a product, only consider it when SKU is verifiable.
+    if '/product' in urllib.parse.urlparse(page.url).path.lower() and page_contains_sku(page,sku):
+        urls.insert(0,page.url)
+    return urls,clicked
 
 def page_contains_sku(page, sku):
-    # Check rendered text and embedded Shopify product/variant data.
+    # Strict verification: SKU must appear as a product identifier, not anywhere in page HTML.
     try:
-        body = page.locator('body').inner_text(timeout=5000)
-        if sku.casefold() in body.casefold(): return True
+        identifiers=page.evaluate(r'''() => {
+          const out=[]; const add=v=>{if(v!==undefined&&v!==null)out.push(String(v));};
+          document.querySelectorAll('script[type="application/ld+json"]').forEach(s=>{
+            try{const walk=x=>{if(Array.isArray(x))return x.forEach(walk);if(x&&typeof x==='object'){
+              const t=x['@type']; if(t==='Product'||(Array.isArray(t)&&t.includes('Product'))){add(x.sku);add(x.mpn);add(x.gtin);add(x.gtin13);add(x.gtin14);}
+              Object.values(x).forEach(walk);
+            }};walk(JSON.parse(s.textContent||'{}'));}catch(e){}
+          });
+          for(const sel of ['[itemprop="sku"]','[itemprop="mpn"]','[data-sku]','[data-product-sku]','.sku','.product-sku','[class*="variant-sku" i]']){
+            document.querySelectorAll(sel).forEach(e=>{add(e.getAttribute('content'));add(e.getAttribute('data-sku'));add(e.innerText);});
+          }
+          return out;
+        }''')
+        for value in identifiers:
+            if re.fullmatch(re.escape(sku),clean(value),re.I): return True
     except: pass
+    # Fallback: exact standalone SKU in rendered product details, not raw HTML or recommendations.
     try:
-        html = page.content()
-        if sku.casefold() in html.casefold(): return True
+        body=page.locator('main').inner_text(timeout=5000)
+        if re.search(r'(?<![A-Za-z0-9])'+re.escape(sku)+r'(?![A-Za-z0-9])',body,re.I): return True
     except: pass
     return False
 
@@ -257,7 +313,7 @@ def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, li
                     if not product_urls:
                         raise RuntimeError("No product result link found for this SKU")
                     matched_page=None
-                    for candidate_url in product_urls[:8]:
+                    for candidate_url in product_urls[:5]:
                         try:
                             page.goto(candidate_url,wait_until="domcontentloaded",timeout=45000)
                             try: page.wait_for_load_state("networkidle",timeout=4000)
@@ -266,7 +322,7 @@ def run_workbook(filepath, progress, mode, supplier_url, sheet_name, sku_col, li
                                 matched_page=page.url; product_url=page.url; break
                         except: continue
                     if not matched_page:
-                        raise RuntimeError("Product result found, but SKU could not be verified on its product page")
+                        raise RuntimeError("Search results did not provide a product page with an exact, verifiable SKU")
                 else:
                     if not identifier.lower().startswith(("http://","https://")):
                         raise ValueError(f"Column {link_col} value is not a valid http(s) URL")
